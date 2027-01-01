@@ -52,7 +52,7 @@ sending_queue:
 ```
 
 - **The limit is in bytes**, because on a small SD card the useful question is how much disk the queue can take.
-- **A full queue makes the Collector stop reading instead of dropping events.** The journal and the Pi-hole log are files on disk already, and the Collector remembers how far it has read, so it should be able to carry on later. I haven't tested a full queue.
+- **A full queue makes the Collector stop reading instead of dropping events.** The Pi-hole log is a file on disk, so the Collector should be able to carry on later from where it stopped. The journal is different: Raspberry Pi OS keeps it in memory, so a reboot while the queue is full would lose login events that hadn't been read yet. I haven't tested a full queue.
 
 ### Testing it
 
