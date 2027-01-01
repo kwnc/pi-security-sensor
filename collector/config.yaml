@@ -1,0 +1,225 @@
+# OpenTelemetry Collector - Raspberry Pi sensor, stage 3
+# Collects: SSH and sudo events from the systemd journal, Pi-hole DNS queries,
+#           Suricata alerts, plus Pi host metrics
+# Sends to: Elastic Cloud (Managed OTLP Endpoint)
+# Install as /etc/otelcol-contrib/config.yaml (otelcol-contrib 0.167.0, arm64)
+#
+# ELASTIC_OTLP_ENDPOINT and ELASTIC_API_KEY come from
+# /etc/otelcol-contrib/secrets.env. Never write them in this file.
+
+extensions:
+  # Disk storage for the journal read position and the export queue,
+  # so a restart or an outage does not lose or duplicate events.
+  file_storage:
+    directory: /var/lib/otelcol-contrib/storage
+    create_directory: true
+    compaction:
+      on_rebound: true
+      directory: /var/lib/otelcol-contrib/storage
+
+receivers:
+  # Raspberry Pi OS writes SSH logs to the journal, not /var/log/auth.log.
+  # Newer OpenSSH versions log as sshd-session, older ones as sshd.
+  journald/auth:
+    identifiers: [sshd, sshd-session, sshd-auth, sudo]
+    priority: debug
+    start_at: end
+    storage: file_storage
+    operators:
+      - type: severity_parser
+        parse_from: body.PRIORITY
+        mapping:
+          fatal: ["0", "1", "2"]
+          error: "3"
+          warn: "4"
+          info: ["5", "6"]
+          debug: "7"
+      - type: move
+        from: body.SYSLOG_IDENTIFIER
+        to: attributes["process.name"]
+      # Keep only the message text; drop the other journal fields.
+      - type: move
+        from: body.MESSAGE
+        to: body
+
+  # Pi-hole's DNS log. Keep questions and blocks. Answers, forwards and cache
+  # hits are most of the lines and add little for detection, so drop them here.
+  file_log/pihole:
+    include: [/var/log/pihole/pihole.log]
+    include_file_name: false
+    start_at: end
+    storage: file_storage
+    operators:
+      - type: filter
+        expr: 'not (body matches "^.{15} dnsmasq\\[\\d+\\]: (UDP|TCP) \\d+ \\S+ (query\\[|gravity blocked|regex denied|exactly denied|special domain|blocked upstream|Mozilla canary|Apple iCloud|Designated Resolver)")'
+      - type: regex_parser
+        regex: '^(?P<time>.{15}) dnsmasq\[\d+\]: (?P<message>.*)$'
+        timestamp:
+          parse_from: attributes.time
+          layout: '%b %e %H:%M:%S'
+      - type: move
+        from: attributes.message
+        to: body
+      - type: remove
+        field: attributes.time
+      - type: add
+        field: attributes["process.name"]
+        value: pihole
+
+  # Suricata writes one JSON object per alert.
+  file_log/suricata:
+    include: [/var/log/suricata/eve.json]
+    include_file_name: false
+    start_at: end
+    storage: file_storage
+    operators:
+      - type: filter
+        expr: 'not (body contains "\"event_type\":\"alert\"")'
+      - type: json_parser
+        parse_to: attributes.eve
+        timestamp:
+          parse_from: attributes.eve.timestamp
+          layout: '%Y-%m-%dT%H:%M:%S.%f%z'
+      - type: add
+        field: attributes["process.name"]
+        value: suricata
+
+  host_metrics:
+    collection_interval: 60s
+    scrapers:
+      cpu:
+        metrics:
+          system.cpu.utilization: { enabled: true }
+          system.cpu.logical.count: { enabled: true }
+      memory:
+        metrics:
+          system.memory.utilization: { enabled: true }
+      load:
+      disk:
+      network:
+      filesystem:
+        metrics:
+          system.filesystem.utilization: { enabled: true }
+        exclude_fs_types:
+          match_type: strict
+          fs_types: [tmpfs, devtmpfs, overlay, squashfs, proc, sysfs, autofs]
+
+processors:
+  # First in every pipeline: protects the Pi if data piles up.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 100
+
+  resource_detection:
+    detectors: [system]
+    system:
+      hostname_sources: [os]
+
+  resource:
+    attributes:
+      - { key: service.name, value: pi-sensor, action: upsert }
+      - { key: deployment.environment.name, value: homelab, action: upsert }
+
+  # Turn SSH messages into fields you can search and alert on.
+  # Field names follow ECS, which Elastic's detections use.
+  transform/ssh:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - IsMatch(log.attributes["process.name"], "^sshd")
+        statements:
+          - merge_maps(log.attributes, ExtractPatterns(log.body, "^Failed (?P<method>\\S+) for (?:invalid user )?(?P<user>.*) from (?P<ip>\\S+) port \\d+"), "upsert") where IsMatch(log.body, "^Failed ")
+          - set(log.attributes["event.outcome"], "failure") where IsMatch(log.body, "^Failed ")
+          - merge_maps(log.attributes, ExtractPatterns(log.body, "^Accepted (?P<method>\\S+) for (?P<user>.*) from (?P<ip>\\S+) port \\d+"), "upsert") where IsMatch(log.body, "^Accepted ")
+          - set(log.attributes["event.outcome"], "success") where IsMatch(log.body, "^Accepted ")
+          - set(log.attributes["event.action"], "ssh_login") where log.attributes["event.outcome"] != nil
+          # With key-only SSH, rejected logins show up as these two messages instead.
+          - merge_maps(log.attributes, ExtractPatterns(log.body, "^Invalid user (?P<user>.*) from (?P<ip>\\S+) port \\d+"), "upsert") where IsMatch(log.body, "^Invalid user ")
+          - set(log.attributes["event.action"], "ssh_invalid_user") where IsMatch(log.body, "^Invalid user ")
+          - merge_maps(log.attributes, ExtractPatterns(log.body, "(?:invalid|authenticating) user (?P<user>.*) (?P<ip>\\S+) port \\d+.*\\[preauth\\]$"), "upsert") where IsMatch(log.body, "^(Connection|Disconnect).* (invalid|authenticating) user .*\\[preauth\\]$")
+          - set(log.attributes["event.action"], "ssh_rejected") where IsMatch(log.body, "^(Connection|Disconnect).* (invalid|authenticating) user .*\\[preauth\\]$")
+          - set(log.attributes["event.outcome"], "failure") where log.attributes["event.action"] == "ssh_invalid_user" or log.attributes["event.action"] == "ssh_rejected"
+          - set(log.attributes["source.ip"], log.attributes["ip"]) where log.attributes["ip"] != nil
+          - set(log.attributes["user.name"], log.attributes["user"]) where log.attributes["user"] != nil
+          - set(log.attributes["ssh.auth.method"], log.attributes["method"]) where log.attributes["method"] != nil
+          - delete_matching_keys(log.attributes, "^(ip|user|method)$")
+
+  # Turn Pi-hole lines into ECS DNS fields. The patterns are anchored at the start,
+  # so a domain name that imitates a log line can't change the result.
+  transform/dns:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - log.attributes["process.name"] == "pihole"
+        statements:
+          - set(log.attributes["event.action"], "dns_query") where IsMatch(log.body, "^(UDP|TCP) \\d+ \\S+ query\\[")
+          - set(log.attributes["event.action"], "dns_blocked") where log.attributes["event.action"] == nil
+          - merge_maps(log.attributes, ExtractPatterns(log.body, "^(?P<proto>UDP|TCP) \\d+ (?P<ip>\\S+)/\\d+ query\\[(?P<type>[^\\]]+)\\] (?P<name>.*) from \\S+$"), "upsert") where log.attributes["event.action"] == "dns_query"
+          - merge_maps(log.attributes, ExtractPatterns(log.body, "^(?P<proto>UDP|TCP) \\d+ (?P<ip>\\S+)/\\d+ (?P<reason>(?:gravity blocked|regex denied|exactly denied)(?:\\s\\(CNAME\\))?|special domain|blocked upstream with (?:known address|NULL address|EDE15|NXRA address)|Mozilla canary domain|Apple iCloud Private Relay domain|Designated Resolver domain) (?P<name>.*) is .*$"), "upsert") where log.attributes["event.action"] == "dns_blocked"
+          - set(log.attributes["source.ip"], log.attributes["ip"]) where log.attributes["ip"] != nil
+          - set(log.attributes["dns.question.name"], log.attributes["name"]) where log.attributes["name"] != nil
+          - set(log.attributes["dns.question.type"], log.attributes["type"]) where log.attributes["type"] != nil
+          - set(log.attributes["network.transport"], ConvertCase(log.attributes["proto"], "lower")) where log.attributes["proto"] != nil
+          - set(log.attributes["pihole.block_reason"], log.attributes["reason"]) where log.attributes["reason"] != nil
+          - delete_matching_keys(log.attributes, "^(ip|name|type|proto|reason)$")
+
+  # Map Suricata alerts to ECS and keep the full alert in event.original.
+  transform/suricata:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - log.attributes["process.name"] == "suricata" and log.attributes["eve"] != nil
+        statements:
+          - set(log.attributes["event.kind"], "alert")
+          - set(log.attributes["event.action"], "suricata_alert")
+          - set(log.attributes["event.original"], log.body)
+          - set(log.attributes["event.severity"], Int(log.attributes["eve"]["alert"]["severity"]))
+          - set(log.attributes["rule.id"], String(Int(log.attributes["eve"]["alert"]["signature_id"])))
+          - set(log.attributes["rule.name"], log.attributes["eve"]["alert"]["signature"])
+          - set(log.attributes["rule.category"], log.attributes["eve"]["alert"]["category"])
+          - set(log.attributes["source.ip"], log.attributes["eve"]["src_ip"])
+          - set(log.attributes["destination.ip"], log.attributes["eve"]["dest_ip"])
+          - set(log.attributes["source.port"], Int(log.attributes["eve"]["src_port"])) where log.attributes["eve"]["src_port"] != nil
+          - set(log.attributes["destination.port"], Int(log.attributes["eve"]["dest_port"])) where log.attributes["eve"]["dest_port"] != nil
+          - set(log.attributes["network.transport"], ConvertCase(log.attributes["eve"]["proto"], "lower"))
+          - set(log.attributes["network.protocol"], log.attributes["eve"]["app_proto"]) where log.attributes["eve"]["app_proto"] != nil and log.attributes["eve"]["app_proto"] != "failed"
+          - set(log.attributes["network.community_id"], log.attributes["eve"]["community_id"]) where log.attributes["eve"]["community_id"] != nil
+          - set(log.body, log.attributes["rule.name"])
+          - delete_key(log.attributes, "eve")
+
+exporters:
+  otlp_grpc/elastic:
+    endpoint: ${env:ELASTIC_OTLP_ENDPOINT}
+    headers:
+      Authorization: "ApiKey ${env:ELASTIC_API_KEY}"
+    timeout: 30s
+    retry_on_failure:
+      enabled: true
+      max_interval: 60s
+      max_elapsed_time: 0s # keep retrying; the default gives up after 5 minutes
+    sending_queue:
+      enabled: true
+      storage: file_storage # on disk; without this the queue lives in memory
+      sizer: bytes
+      queue_size: 200_000_000 # about 200 MB
+      block_on_overflow: true
+      batch:
+        flush_timeout: 5s
+        min_size: 1_000_000
+        max_size: 4_000_000
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [journald/auth, file_log/pihole, file_log/suricata]
+      processors: [memory_limiter, resource_detection, resource, transform/ssh, transform/dns, transform/suricata]
+      exporters: [otlp_grpc/elastic]
+    metrics:
+      receivers: [host_metrics]
+      processors: [memory_limiter, resource_detection, resource]
+      exporters: [otlp_grpc/elastic]

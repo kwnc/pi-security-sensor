@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenTelemetry Collector gateway (merges DNS lookups)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/otelcol-contrib/secrets.env
+ExecStart=/usr/bin/otelcol-contrib --config=/etc/otelcol-gateway/config.yaml
+User=otelcol-contrib
+Group=otelcol-contrib
+# Makes /var/lib/otelcol-gateway for the disk queue, the only place it may write.
+StateDirectory=otelcol-gateway
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+Restart=on-failure
+# A normal stop moves lookups that are waiting to be merged to the disk queue.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

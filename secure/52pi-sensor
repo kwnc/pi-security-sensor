@@ -1,0 +1,24 @@
+// Automatic updates, every morning. Adds to Debian's 50unattended-upgrades,
+// which already covers Debian's security and bug fixes.
+
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+
+// Many packages on the Pi, libc6 included, come from Raspberry Pi's own source.
+// It has no separate security channel, so this installs all its updates.
+Unattended-Upgrade::Origins-Pattern {
+    "origin=Raspberry Pi Foundation,codename=${distro_codename}";
+};
+
+// Update these by hand: they only work after a restart, and a bad one could
+// stop the Pi from starting or take down its WiFi.
+Unattended-Upgrade::Package-Blacklist {
+    "linux-image-";
+    "linux-headers-";
+    "raspi-firmware";
+    "rpi-eeprom";
+    "firmware-";
+};
+
+Unattended-Upgrade::Automatic-Reboot "false";

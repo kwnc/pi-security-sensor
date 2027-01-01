@@ -1,0 +1,110 @@
+# Elastic detection rules for the Pi sensor.
+# Paste everything into Elastic's Developer tools > Console, select it all and run it.
+# Running it twice is safe: a rule that already exists gives a 409 conflict error.
+
+# One source opened 50 or more connections within a minute. Raised by the Suricata rule PI-SENSOR Possible TCP port scan.
+POST kbn:/api/alerting/rule/b111745c-5567-45d7-a35e-dda3c84c7659
+{
+  "name": "Pi sensor: port scan",
+  "rule_type_id": ".es-query",
+  "consumer": "logs",
+  "enabled": true,
+  "tags": [
+    "pi-sensor",
+    "T1046"
+  ],
+  "schedule": {
+    "interval": "1m"
+  },
+  "actions": [],
+  "params": {
+    "searchType": "esqlQuery",
+    "esqlQuery": {
+      "esql": "FROM logs-* | WHERE event.action == \"suricata_alert\" AND rule.id == \"1000001\" | STATS alerts = COUNT(*), last_seen = MAX(@timestamp) BY source.ip"
+    },
+    "timeField": "@timestamp",
+    "timeWindowSize": 5,
+    "timeWindowUnit": "m",
+    "threshold": [
+      0
+    ],
+    "thresholdComparator": ">",
+    "aggType": "count",
+    "groupBy": "row",
+    "size": 10,
+    "excludeHitsFromPreviousRun": false
+  }
+}
+
+# One source failed to log in over SSH 10 or more times within 5 minutes.
+POST kbn:/api/alerting/rule/3c0a9958-3a76-4e5d-9209-49a1216f7bfb
+{
+  "name": "Pi sensor: repeated failed SSH logins",
+  "rule_type_id": ".es-query",
+  "consumer": "logs",
+  "enabled": true,
+  "tags": [
+    "pi-sensor",
+    "T1110"
+  ],
+  "schedule": {
+    "interval": "1m"
+  },
+  "actions": [],
+  "params": {
+    "searchType": "esqlQuery",
+    "esqlQuery": {
+      "esql": "FROM logs-* | WHERE event.action == \"ssh_rejected\" OR (event.action == \"ssh_login\" AND event.outcome == \"failure\") | STATS failures = COUNT(*), users_tried = COUNT_DISTINCT(user.name) BY source.ip | WHERE failures >= 10"
+    },
+    "timeField": "@timestamp",
+    "timeWindowSize": 5,
+    "timeWindowUnit": "m",
+    "threshold": [
+      0
+    ],
+    "thresholdComparator": ">",
+    "aggType": "count",
+    "groupBy": "row",
+    "size": 10,
+    "excludeHitsFromPreviousRun": false
+  }
+}
+
+# One device looked up 50 or more different, very long names under the same parent domain within 5 minutes.
+POST kbn:/api/alerting/rule/8fb9b61d-3f3b-4b91-976a-b41000b3b604
+{
+  "name": "Pi sensor: possible DNS tunnel",
+  "rule_type_id": ".es-query",
+  "consumer": "logs",
+  "enabled": true,
+  "tags": [
+    "pi-sensor",
+    "T1071.004"
+  ],
+  "schedule": {
+    "interval": "1m"
+  },
+  "actions": [],
+  "params": {
+    "searchType": "esqlQuery",
+    "esqlQuery": {
+      "esql": "FROM logs-* | WHERE event.action == \"dns_query\" | EVAL parent = MV_CONCAT(MV_SLICE(SPLIT(dns.question.name, \".\"), -2, -1), \".\") | EVAL sub_length = LENGTH(dns.question.name) - LENGTH(parent) | STATS names = COUNT_DISTINCT(dns.question.name), avg_length = AVG(sub_length) BY source.ip, parent | WHERE names >= 50 AND avg_length >= 40"
+    },
+    "timeField": "@timestamp",
+    "timeWindowSize": 5,
+    "timeWindowUnit": "m",
+    "threshold": [
+      0
+    ],
+    "thresholdComparator": ">",
+    "aggType": "count",
+    "groupBy": "row",
+    "size": 10,
+    "excludeHitsFromPreviousRun": false
+  }
+}
+
+# To remove a rule, uncomment its line and run it.
+# DELETE kbn:/api/alerting/rule/b111745c-5567-45d7-a35e-dda3c84c7659   (Pi sensor: port scan)
+# DELETE kbn:/api/alerting/rule/3c0a9958-3a76-4e5d-9209-49a1216f7bfb   (Pi sensor: repeated failed SSH logins)
+# DELETE kbn:/api/alerting/rule/8fb9b61d-3f3b-4b91-976a-b41000b3b604   (Pi sensor: possible DNS tunnel)

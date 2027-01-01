@@ -1,0 +1,9 @@
+[Unit]
+Description=Update Suricata's detection rules every night
+
+[Timer]
+OnCalendar=*-*-* 04:30
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

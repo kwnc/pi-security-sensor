@@ -1,0 +1,5 @@
+# Real credentials live only on the Pi, in /etc/otelcol-contrib/secrets.env
+secrets.env
+*.env
+!*.env.example
+.DS_Store

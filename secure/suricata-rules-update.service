@@ -1,0 +1,16 @@
+[Unit]
+Description=Update Suricata's detection rules
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# suricata-update tests new rules first and goes back to the old ones if the
+# test fails. It runs the command below only when rules have changed.
+# A restart, not a live reload, because a reload keeps both rule sets in memory.
+ExecStart=/usr/bin/suricata-update --reload-command "systemctl try-restart suricata"
+TimeoutStartSec=15min
+# If the Pi gets busy or runs out of memory, this gives way first.
+Nice=19
+IOSchedulingClass=idle
+OOMScoreAdjust=800

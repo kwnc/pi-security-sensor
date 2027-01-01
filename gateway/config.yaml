@@ -1,0 +1,111 @@
+# OpenTelemetry Collector - gateway between the Pi's Collector and Elastic
+# Merges repeated DNS lookups. Everything else passes through unchanged.
+#
+# ELASTIC_OTLP_ENDPOINT and ELASTIC_API_KEY come from the environment.
+# Never write them in this file.
+
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol-gateway/storage
+    create_directory: true
+    compaction:
+      on_rebound: true
+      directory: /var/lib/otelcol-gateway/storage
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        # Only reachable from the same machine. On another machine this needs
+        # TLS and a login first, or anyone on the network could send fake events.
+        endpoint: 127.0.0.1:4317
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 300
+    spike_limit_mib: 75
+
+  # Decides which lookups count as the same one.
+  # - By the minute they happened in, not the minute they arrived. Without this, a
+  #   backlog after an outage would be merged into one moment.
+  # - Devices often ask for a name's IPv4, IPv6 and HTTPS records at once. Those
+  #   count as one. Other types, such as TXT, which DNS tunnels often use, stay apart.
+  transform/merge_key:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - log.attributes["event.action"] == "dns_query"
+        statements:
+          - set(log.attributes["minute"], FormatTime(log.time, "%Y-%m-%dT%H:%M"))
+          - set(log.attributes["dns.question.type"], "A/AAAA/HTTPS") where IsMatch(log.attributes["dns.question.type"], "^(A|AAAA|HTTPS)$")
+
+  # One event per device, name, type and minute, with the number of lookups in
+  # log_count. Logins, alerts and blocked lookups do not match the condition, so
+  # they skip the merging and go straight to the queue on disk.
+  #
+  # Lookups wait here in memory: if the gateway crashes, up to one interval is lost.
+  log_dedup/dns:
+    interval: 60s
+    timestamp_mode: preserved # the default is the time of sending
+    conditions:
+      - log.attributes["event.action"] == "dns_query"
+    include_fields:
+      - attributes.source\.ip
+      - attributes.dns\.question\.name
+      - attributes.dns\.question\.type
+      - attributes.minute
+
+  transform/cleanup:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - log.attributes["event.action"] == "dns_query"
+        statements:
+          - delete_matching_keys(log.attributes, "^(minute|first_observed_timestamp|last_observed_timestamp|last_event_timestamp)$")
+
+exporters:
+  otlp_grpc/elastic:
+    endpoint: ${env:ELASTIC_OTLP_ENDPOINT}
+    headers:
+      Authorization: "ApiKey ${env:ELASTIC_API_KEY}"
+    timeout: 30s
+    retry_on_failure:
+      enabled: true
+      max_interval: 60s
+      max_elapsed_time: 0s # keep retrying; the default gives up after 5 minutes
+    sending_queue:
+      enabled: true
+      storage: file_storage
+      sizer: bytes
+      queue_size: 200_000_000
+      block_on_overflow: true
+      batch:
+        flush_timeout: 5s
+        min_size: 1_000_000
+        max_size: 4_000_000
+
+service:
+  extensions: [file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8889 # the Pi's own Collector uses 8888
+                without_scope_info: true
+                without_type_suffix: true
+                without_units: true
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/merge_key, log_dedup/dns, transform/cleanup]
+      exporters: [otlp_grpc/elastic]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_grpc/elastic]

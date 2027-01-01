@@ -1,0 +1,12 @@
+# Loaded on top of the Pi's config.yaml: sends to the gateway instead of Elastic.
+#
+# The exporter keeps its name on purpose. Its queue on disk is stored under that
+# name, so events that are waiting during the switch are sent, not left behind.
+
+exporters:
+  otlp_grpc/elastic:
+    endpoint: 127.0.0.1:4317
+    tls:
+      insecure: true # stays on this machine
+    headers:
+      Authorization: "not needed" # only the gateway uses the Elastic key

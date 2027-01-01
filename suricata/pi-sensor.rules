@@ -1,0 +1,3 @@
+# One alert per source per minute once it opens 50 connections within that minute.
+# A very slow scan (for example nmap -T1) stays under this limit.
+alert tcp $EXTERNAL_NET any -> $HOME_NET any (msg:"PI-SENSOR Possible TCP port scan"; flags:S,12; threshold:type both, track by_src, count 50, seconds 60; classtype:network-scan; sid:1000001; rev:1;)
