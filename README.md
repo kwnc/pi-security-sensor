@@ -493,7 +493,7 @@ Not tested yet: a reboot of the Pi.
 - The Collector read the real log through its read-only access, and Elastic accepted every event with none refused.
 - The `doubleclick.net` block shows up in Elastic's Discover as `dns_blocked`.
 
-Not tested yet: the daily log rotation and a reboot.
+Not tested yet: a reboot. The daily log rotation has worked since, see [the first night](#first-night-of-automatic-jobs-2027-01-02).
 
 ### Suricata trial on the real Pi, 2026-12-31
 
@@ -547,7 +547,7 @@ Run on the real Pi as a normal user in a temporary folder, with the installed ru
 - The real rule update ran in 24 seconds and found no changes, so Suricata was not restarted.
 - Pi-hole and the Collector kept running, and the Collector reported no errors.
 
-Not seen yet: a nightly rule update that brings new rules, and a real automatic system update. None were waiting on the day.
+Not seen yet: a nightly rule update that brings new rules, and an automatic system update that installs something. None were waiting on the day or in [the first night](#first-night-of-automatic-jobs-2027-01-02).
 
 ### Pi-hole on the Mac, 2027-01-01
 
@@ -636,6 +636,20 @@ Elastic was unreachable from 18:48:52 to 18:56:00, and both Collectors were kill
 - Neither Collector gave up on any event, and Pi-hole kept running.
 
 As in the first test, only log events were counted in Elastic, not the metrics.
+
+### First night of automatic jobs, 2027-01-02
+
+| Job | Time | Result |
+| --- | --- | --- |
+| Pi-hole's log rotation | 00:06 | Worked. The Collector opened the new log 8 seconds later and kept reading |
+| Suricata rule update | 04:56 | Worked. No new rules, so Suricata was not restarted |
+| Automatic system update | 06:03 | Worked. Nothing to install, and no restart needed |
+
+- No event failed to send overnight, and both Collectors kept running.
+- In the 15 hours from 20:07 on 2027-01-01, the gateway merged 8,195 lookups into 4,093 events, or 50.1% fewer. Across all log events the saving was 42.1%. These are interim figures, and a full week is still to be measured.
+- Suricata raised 26 low-priority alerts, all for ordinary lookups by the laptop. Each lookup is reported twice: from the laptop to the Pi, and from the Pi to its DNS provider.
+
+Not checked: whether a line was lost in the seconds around the rotation.
 
 ## License
 
